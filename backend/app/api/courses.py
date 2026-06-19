@@ -37,18 +37,29 @@ async def list_available_courses(db: AsyncSession = Depends(get_db), current=Dep
     enrolled_sub = select(CourseEnrollment.course_id).where(CourseEnrollment.student_id == user_id)
 
     # Query for courses NOT in that list
+    # Use scalar subqueries to avoid Cartesian product overcounting and for better performance
+    student_count_sub = (
+        select(func.count(CourseEnrollment.enrollment_id))
+        .where(CourseEnrollment.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+    session_count_sub = (
+        select(func.count(Session.session_id))
+        .where(Session.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+
     q = (
         select(
             Course,
             User.name.label("lecturer_name"),
-            func.count(CourseEnrollment.enrollment_id).label("total_students"),
-            func.count(Session.session_id).label("total_sessions")
+            student_count_sub.label("total_students"),
+            session_count_sub.label("total_sessions")
         )
         .join(User, Course.lecturer_id == User.user_id)
-        .outerjoin(CourseEnrollment, Course.course_id == CourseEnrollment.course_id)
-        .outerjoin(Session, Course.course_id == Session.course_id)
         .where(Course.course_id.not_in(enrolled_sub))
-        .group_by(Course.course_id, User.name)
     )
 
     res = await db.execute(q)
@@ -74,32 +85,48 @@ async def list_my_courses(db: AsyncSession = Depends(get_db), current=Depends(ge
     user_id = current.get("id")
 
     # Get courses student is enrolled in
+    # Use scalar subqueries to avoid Cartesian product overcounting and eliminate N+1 bottleneck
+    student_count_sub = (
+        select(func.count(CourseEnrollment.enrollment_id))
+        .where(CourseEnrollment.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+    session_count_sub = (
+        select(func.count(Session.session_id))
+        .where(Session.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+    attendance_sub = (
+        select(func.avg(AttendanceRecord.attendance_pct))
+        .where(
+            AttendanceRecord.student_id == user_id,
+            AttendanceRecord.session_id.in_(
+                select(Session.session_id).where(Session.course_id == Course.course_id)
+            )
+        )
+        .scalar_subquery()
+        .correlate(Course)
+    )
+
     q = (
         select(
             Course,
             User.name.label("lecturer_name"),
-            func.count(CourseEnrollment.enrollment_id).label("total_students"),
-            func.count(Session.session_id).label("total_sessions")
+            student_count_sub.label("total_students"),
+            session_count_sub.label("total_sessions"),
+            attendance_sub.label("attendance_percentage")
         )
         .join(User, Course.lecturer_id == User.user_id)
         .join(CourseEnrollment, Course.course_id == CourseEnrollment.course_id)
-        .outerjoin(Session, Course.course_id == Session.course_id)
         .where(CourseEnrollment.student_id == user_id)
-        .group_by(Course.course_id, User.name)
     )
 
     res = await db.execute(q)
     results = []
     for row in res.all():
         course = row[0]
-        # Calculate attendance percentage for this course
-        att_q = select(func.avg(AttendanceRecord.attendance_pct)).where(
-            AttendanceRecord.student_id == user_id,
-            AttendanceRecord.session_id.in_(select(Session.session_id).where(Session.course_id == course.course_id))
-        )
-        att_res = await db.execute(att_q)
-        avg_att = att_res.scalar() or 0.0
-
         results.append({
             "course_id": str(course.course_id),
             "name": course.name,
@@ -109,7 +136,7 @@ async def list_my_courses(db: AsyncSession = Depends(get_db), current=Depends(ge
             "lecturer_name": row.lecturer_name,
             "total_students": row.total_students,
             "total_sessions": row.total_sessions,
-            "attendance_percentage": float(avg_att)
+            "attendance_percentage": float(row.attendance_percentage or 0.0)
         })
     return results
 
