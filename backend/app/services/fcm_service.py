@@ -10,8 +10,12 @@ async def send_push_notification(
     if not settings.FCM_SERVER_KEY:
         return
 
-    for token in fcm_tokens:
-        async with httpx.AsyncClient() as client:
+    # Legacy FCM multicast allows up to 1000 registration_ids per request
+    # This significantly reduces network overhead by batching notifications
+    batch_size = 1000
+    async with httpx.AsyncClient() as client:
+        for i in range(0, len(fcm_tokens), batch_size):
+            batch = fcm_tokens[i : i + batch_size]
             try:
                 await client.post(
                     "https://fcm.googleapis.com/fcm/send",
@@ -20,10 +24,10 @@ async def send_push_notification(
                         "Content-Type": "application/json"
                     },
                     json={
-                        "to": token,
+                        "registration_ids": batch,
                         "notification": {"title": title, "body": body},
                         "data": data
                     }
                 )
             except Exception as e:
-                print(f"Error sending push: {e}")
+                print(f"Error sending push batch: {e}")
