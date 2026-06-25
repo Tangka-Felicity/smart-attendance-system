@@ -36,25 +36,36 @@ async def list_available_courses(db: AsyncSession = Depends(get_db), current=Dep
     # Subquery for courses the student is already enrolled in
     enrolled_sub = select(CourseEnrollment.course_id).where(CourseEnrollment.student_id == user_id)
 
-    # Query for courses NOT in that list
+    # Optimization: Use correlated scalar subqueries for counts instead of multiple JOINs.
+    # This prevents Cartesian product issues (inflated counts) and improves performance.
+    students_sub = (
+        select(func.count(CourseEnrollment.enrollment_id))
+        .where(CourseEnrollment.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+    sessions_sub = (
+        select(func.count(Session.session_id))
+        .where(Session.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+
     q = (
         select(
             Course,
             User.name.label("lecturer_name"),
-            func.count(CourseEnrollment.enrollment_id).label("total_students"),
-            func.count(Session.session_id).label("total_sessions")
+            students_sub.label("total_students"),
+            sessions_sub.label("total_sessions")
         )
         .join(User, Course.lecturer_id == User.user_id)
-        .outerjoin(CourseEnrollment, Course.course_id == CourseEnrollment.course_id)
-        .outerjoin(Session, Course.course_id == Session.course_id)
         .where(Course.course_id.not_in(enrolled_sub))
-        .group_by(Course.course_id, User.name)
     )
 
     res = await db.execute(q)
     results = []
     for row in res.all():
-        course = row[0]
+        course = row.Course
         results.append({
             "course_id": str(course.course_id),
             "name": course.name,
@@ -62,8 +73,8 @@ async def list_available_courses(db: AsyncSession = Depends(get_db), current=Dep
             "semester": course.semester,
             "academic_year": course.academic_year,
             "lecturer_name": row.lecturer_name,
-            "total_students": row.total_students,
-            "total_sessions": row.total_sessions
+            "total_students": row.total_students or 0,
+            "total_sessions": row.total_sessions or 0
         })
     return results
 
@@ -73,33 +84,49 @@ async def list_available_courses(db: AsyncSession = Depends(get_db), current=Dep
 async def list_my_courses(db: AsyncSession = Depends(get_db), current=Depends(get_current_user())):
     user_id = current.get("id")
 
-    # Get courses student is enrolled in
+    # Optimization: Use correlated scalar subqueries for counts and attendance average.
+    # This eliminates the N+1 query problem and prevents Cartesian product fan-out.
+    students_sub = (
+        select(func.count(CourseEnrollment.enrollment_id))
+        .where(CourseEnrollment.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+    sessions_sub = (
+        select(func.count(Session.session_id))
+        .where(Session.course_id == Course.course_id)
+        .scalar_subquery()
+        .correlate(Course)
+    )
+    att_sub = (
+        select(func.avg(AttendanceRecord.attendance_pct))
+        .where(
+            AttendanceRecord.student_id == user_id,
+            AttendanceRecord.session_id.in_(
+                select(Session.session_id).where(Session.course_id == Course.course_id)
+            )
+        )
+        .scalar_subquery()
+        .correlate(Course)
+    )
+
     q = (
         select(
             Course,
             User.name.label("lecturer_name"),
-            func.count(CourseEnrollment.enrollment_id).label("total_students"),
-            func.count(Session.session_id).label("total_sessions")
+            students_sub.label("total_students"),
+            sessions_sub.label("total_sessions"),
+            att_sub.label("attendance_percentage")
         )
         .join(User, Course.lecturer_id == User.user_id)
         .join(CourseEnrollment, Course.course_id == CourseEnrollment.course_id)
-        .outerjoin(Session, Course.course_id == Session.course_id)
         .where(CourseEnrollment.student_id == user_id)
-        .group_by(Course.course_id, User.name)
     )
 
     res = await db.execute(q)
     results = []
     for row in res.all():
-        course = row[0]
-        # Calculate attendance percentage for this course
-        att_q = select(func.avg(AttendanceRecord.attendance_pct)).where(
-            AttendanceRecord.student_id == user_id,
-            AttendanceRecord.session_id.in_(select(Session.session_id).where(Session.course_id == course.course_id))
-        )
-        att_res = await db.execute(att_q)
-        avg_att = att_res.scalar() or 0.0
-
+        course = row.Course
         results.append({
             "course_id": str(course.course_id),
             "name": course.name,
@@ -107,9 +134,9 @@ async def list_my_courses(db: AsyncSession = Depends(get_db), current=Depends(ge
             "semester": course.semester,
             "academic_year": course.academic_year,
             "lecturer_name": row.lecturer_name,
-            "total_students": row.total_students,
-            "total_sessions": row.total_sessions,
-            "attendance_percentage": float(avg_att)
+            "total_students": row.total_students or 0,
+            "total_sessions": row.total_sessions or 0,
+            "attendance_percentage": float(row.attendance_percentage or 0.0)
         })
     return results
 
