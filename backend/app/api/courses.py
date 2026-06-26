@@ -36,19 +36,31 @@ async def list_available_courses(db: AsyncSession = Depends(get_db), current=Dep
     # Subquery for courses the student is already enrolled in
     enrolled_sub = select(CourseEnrollment.course_id).where(CourseEnrollment.student_id == user_id)
 
+    # Optimization: Use correlated scalar subqueries to avoid Cartesian product and improve performance.
+    # This prevents the "total_students" and "total_sessions" from being multiplied by each other's counts.
+    total_students_sub = (
+        select(func.count(CourseEnrollment.enrollment_id))
+        .where(CourseEnrollment.course_id == Course.course_id)
+        .correlate(Course)
+        .scalar_subquery()
+    )
+    total_sessions_sub = (
+        select(func.count(Session.session_id))
+        .where(Session.course_id == Course.course_id)
+        .correlate(Course)
+        .scalar_subquery()
+    )
+
     # Query for courses NOT in that list
     q = (
         select(
             Course,
             User.name.label("lecturer_name"),
-            func.count(CourseEnrollment.enrollment_id).label("total_students"),
-            func.count(Session.session_id).label("total_sessions")
+            total_students_sub.label("total_students"),
+            total_sessions_sub.label("total_sessions")
         )
         .join(User, Course.lecturer_id == User.user_id)
-        .outerjoin(CourseEnrollment, Course.course_id == CourseEnrollment.course_id)
-        .outerjoin(Session, Course.course_id == Session.course_id)
         .where(Course.course_id.not_in(enrolled_sub))
-        .group_by(Course.course_id, User.name)
     )
 
     res = await db.execute(q)
@@ -73,19 +85,31 @@ async def list_available_courses(db: AsyncSession = Depends(get_db), current=Dep
 async def list_my_courses(db: AsyncSession = Depends(get_db), current=Depends(get_current_user())):
     user_id = current.get("id")
 
+    # Optimization: Use correlated scalar subqueries to avoid Cartesian product and improve performance.
+    total_students_sub = (
+        select(func.count(CourseEnrollment.enrollment_id))
+        .where(CourseEnrollment.course_id == Course.course_id)
+        .correlate(Course)
+        .scalar_subquery()
+    )
+    total_sessions_sub = (
+        select(func.count(Session.session_id))
+        .where(Session.course_id == Course.course_id)
+        .correlate(Course)
+        .scalar_subquery()
+    )
+
     # Get courses student is enrolled in
     q = (
         select(
             Course,
             User.name.label("lecturer_name"),
-            func.count(CourseEnrollment.enrollment_id).label("total_students"),
-            func.count(Session.session_id).label("total_sessions")
+            total_students_sub.label("total_students"),
+            total_sessions_sub.label("total_sessions")
         )
         .join(User, Course.lecturer_id == User.user_id)
         .join(CourseEnrollment, Course.course_id == CourseEnrollment.course_id)
-        .outerjoin(Session, Course.course_id == Session.course_id)
         .where(CourseEnrollment.student_id == user_id)
-        .group_by(Course.course_id, User.name)
     )
 
     res = await db.execute(q)
