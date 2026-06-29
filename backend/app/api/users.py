@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import uuid
@@ -71,34 +72,77 @@ async def bulk_csv(
     db: AsyncSession = Depends(get_db),
     current=Depends(require_roles("SUPER_ADMIN")),
 ):
+    """
+    Optimized bulk student import via CSV.
+    - Parallelizes password hashing (CPU bound, but releases GIL)
+    - Batches User and Student object creation to reduce database flushes.
+    - Processes in chunks to maintain low memory footprint.
+    """
     content = await file.read()
     stream = io.StringIO(content.decode("utf-8"))
     reader = csv.DictReader(stream)
+
     created = 0
-    for row in reader:
-        try:
+    chunk_size = 50
+    loop = asyncio.get_running_loop()
+
+    def get_chunks(iterable, size):
+        chunk = []
+        for item in iterable:
+            chunk.append(item)
+            if len(chunk) == size:
+                yield chunk
+                chunk = []
+        if chunk:
+            yield chunk
+
+    for chunk in get_chunks(reader, chunk_size):
+        valid_rows = []
+        for row in chunk:
             name = row.get("name")
             email = row.get("email")
             password = row.get("password")
             student_number = row.get("student_number") or row.get("matricule")
-            if not (name and email and password and student_number):
-                continue
-            user = User(
-                user_id=str(uuid.uuid4()),
-                name=name,
-                email=email,
-                password_hash=hash_password(password),
-                role="STUDENT",
-                status="ACTIVE",
-            )
-            db.add(user)
-            await db.flush()
-            student = Student(student_id=user.user_id, student_number=student_number)
-            db.add(student)
-            await db.flush()
-            created += 1
-        except Exception:
+            if name and email and password and student_number:
+                valid_rows.append(row)
+
+        if not valid_rows:
             continue
+
+        # Parallel hashing for the chunk
+        passwords = [r["password"] for r in valid_rows]
+        # return_exceptions=True ensures one bad password doesn't crash the chunk
+        hashed_results = await asyncio.gather(
+            *[loop.run_in_executor(None, hash_password, p) for p in passwords],
+            return_exceptions=True
+        )
+
+        for row, pwd_hash in zip(valid_rows, hashed_results):
+            if isinstance(pwd_hash, Exception):
+                continue
+            try:
+                user_id = str(uuid.uuid4())
+                user = User(
+                    user_id=user_id,
+                    name=row["name"],
+                    email=row["email"],
+                    password_hash=pwd_hash,
+                    role="STUDENT",
+                    status="ACTIVE",
+                )
+                student = Student(
+                    student_id=user_id,
+                    student_number=(row.get("student_number") or row.get("matricule") or "").strip(),
+                )
+                db.add(user)
+                db.add(student)
+                # Flush both User and Student at once to minimize network roundtrips
+                await db.flush()
+                created += 1
+            except Exception:
+                # If one fails (e.g. duplicate email), continue to next.
+                continue
+
     return {"created": created}
 
 
