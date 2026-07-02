@@ -16,6 +16,7 @@ from app.api import (
 )
 from app.core.config import settings
 from app.core.dependencies import get_redis
+from app.core.http_client import AsyncHttpClient
 from app.workers.anomaly_worker import run_anomaly_checks
 from app.workers.qr_worker import refresh_all_open_sessions
 from app.services.scheduler_service import start_scheduler
@@ -23,6 +24,9 @@ from app.services.scheduler_service import start_scheduler
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Initialize shared HTTP client
+    await AsyncHttpClient.get_client()
+
     scheduler = AsyncIOScheduler()
     scheduler.add_job(
         refresh_all_open_sessions,
@@ -46,7 +50,9 @@ async def lifespan(app: FastAPI):
     finally:
         scheduler.shutdown()
         redis = await get_redis()
-        await redis.close()
+        if redis:
+            await redis.close()
+        await AsyncHttpClient.close_client()
 
 
 app = FastAPI(
