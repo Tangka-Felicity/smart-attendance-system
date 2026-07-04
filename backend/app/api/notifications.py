@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_current_user
@@ -20,12 +20,30 @@ async def list_notifications(
     current=Depends(get_current_user()),
 ):
     user_id = current.get("id")
-    q = select(Notification).where(Notification.recipient_id == user_id).order_by(Notification.sent_at.desc()).limit(limit).offset(offset)
+    q = (
+        select(Notification)
+        .where(Notification.recipient_id == user_id)
+        .order_by(Notification.sent_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
     res = await db.execute(q)
     notifications = res.scalars().all()
-    q2 = select(Notification).where(Notification.recipient_id == user_id, Notification.read_at == None)
+
+    # Optimization: Use func.count() to get unread count at database level.
+    # This avoids fetching all unread notifications into memory,
+    # reducing O(N) memory/transfer to O(1).
+    q2 = (
+        select(func.count())
+        .select_from(Notification)
+        .where(
+            Notification.recipient_id == user_id,
+            Notification.read_at.is_(None)
+        )
+    )
     res2 = await db.execute(q2)
-    unread_count = len(res2.scalars().all())
+    unread_count = res2.scalar() or 0
+
     return {"notifications": notifications, "unread_count": unread_count}
 
 
