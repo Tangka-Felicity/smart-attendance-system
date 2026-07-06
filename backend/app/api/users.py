@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import uuid
@@ -71,34 +72,66 @@ async def bulk_csv(
     db: AsyncSession = Depends(get_db),
     current=Depends(require_roles("SUPER_ADMIN")),
 ):
+    """
+    ⚡ Bolt Optimization: Parallelized password hashing and batched validation.
+    Bcrypt is CPU-intensive and synchronous; running it in a loop blocks the event loop.
+    We now use asyncio.to_thread to run hashing in parallel across multiple threads.
+    """
     content = await file.read()
     stream = io.StringIO(content.decode("utf-8"))
     reader = csv.DictReader(stream)
-    created = 0
+
+    # 1. Extract and validate rows
+    valid_rows = []
     for row in reader:
+        name = row.get("name")
+        email = row.get("email")
+        password = row.get("password")
+        student_number = row.get("student_number") or row.get("matricule")
+        if name and email and password and student_number:
+            valid_rows.append({
+                "name": name,
+                "email": email,
+                "password": password,
+                "student_number": student_number
+            })
+
+    if not valid_rows:
+        return {"created": 0}
+
+    # 2. Parallel password hashing (CPU-bound optimization)
+    # This utilizes multiple cores and prevents blocking the FastAPI event loop.
+    hashed_passwords = await asyncio.gather(
+        *[asyncio.to_thread(hash_password, row["password"]) for row in valid_rows]
+    )
+
+    # 3. Database persistence
+    created = 0
+    for row, pwd_hash in zip(valid_rows, hashed_passwords):
         try:
-            name = row.get("name")
-            email = row.get("email")
-            password = row.get("password")
-            student_number = row.get("student_number") or row.get("matricule")
-            if not (name and email and password and student_number):
-                continue
-            user = User(
-                user_id=str(uuid.uuid4()),
-                name=name,
-                email=email,
-                password_hash=hash_password(password),
-                role="STUDENT",
-                status="ACTIVE",
-            )
-            db.add(user)
-            await db.flush()
-            student = Student(student_id=user.user_id, student_number=student_number)
-            db.add(student)
-            await db.flush()
-            created += 1
+            # Use a savepoint to allow skipping individual failures (e.g. duplicate email)
+            # without breaking the entire transaction.
+            async with db.begin_nested():
+                user_id = uuid.uuid4()
+                user = User(
+                    user_id=user_id,
+                    name=row["name"],
+                    email=row["email"],
+                    password_hash=pwd_hash,
+                    role="STUDENT",
+                    status="ACTIVE",
+                )
+                db.add(user)
+                await db.flush()
+
+                student = Student(student_id=user.user_id, student_number=row["student_number"])
+                db.add(student)
+                await db.flush()
+                created += 1
         except Exception:
+            # Skip rows that cause database errors (e.g., unique constraint violations)
             continue
+
     return {"created": created}
 
 
